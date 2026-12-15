@@ -22,6 +22,7 @@ let monthListRequest = 0;
 let selectionVersion = 0;
 let taskLoadState = "loading";
 const pendingEdits = new Set();
+const pendingStatuses = new Map();
 
 const monthLabel = new Intl.DateTimeFormat("pt-BR", {
   month: "long",
@@ -149,7 +150,8 @@ function renderTasks(tasks, month) {
     const notesKey = `${month}:${task.id}:notes`;
     const statusKey = `${month}:${task.id}:status`;
     saveNotesButton.disabled = pendingEdits.has(notesKey);
-    statusSelect.disabled = pendingEdits.has(statusKey);
+    statusSelect.disabled = pendingStatuses.has(statusKey);
+    statusSelect.dataset.taskId = String(task.id);
 
     const saveNotes = async () => {
       if (pendingEdits.has(notesKey) || activeMonth !== month) return;
@@ -179,19 +181,29 @@ function renderTasks(tasks, month) {
     });
 
     statusSelect.addEventListener("change", async (event) => {
-      if (pendingEdits.has(statusKey) || activeMonth !== month) return;
-      const value = event.target.value;
-      pendingEdits.add(statusKey);
-      // Keep the displayed status and counts together until the server commits.
-      statusSelect.value = task.status;
-      statusSelect.disabled = true;
+      if (pendingStatuses.has(statusKey) || activeMonth !== month) return;
+      const status = event.target.value;
+      const previousStatus = task.status;
+      if (status === previousStatus) return;
+
+      pendingStatuses.set(statusKey, status);
+      updateVisibleStatus(month, task.id, status);
+      let saveError;
       try {
-        await apiPatch("/api/tasks/status", { month, taskId: task.id, status: value });
+        await apiPatch("/api/tasks/status", { month, taskId: task.id, status });
       } catch (error) {
-        if (activeMonth === month) alert(error.message);
+        saveError = error;
       } finally {
-        pendingEdits.delete(statusKey);
-        if (activeMonth === month) await loadAndRenderTasks(month);
+        pendingStatuses.delete(statusKey);
+        if (activeMonth === month) {
+          if (taskLoadState === "loading") {
+            // A request from navigation may have read the pre-save state.
+            await loadAndRenderTasks(month);
+          } else if (taskLoadState === "ready") {
+            updateVisibleStatus(month, task.id, saveError ? previousStatus : status);
+          }
+          if (saveError && activeMonth === month) alert(saveError.message);
+        }
       }
     });
 
@@ -210,6 +222,27 @@ function renderTasks(tasks, month) {
     });
 
     tasksContainer.appendChild(node);
+  }
+}
+
+function updateVisibleStatus(month, taskId, status) {
+  if (activeMonth !== month || taskLoadState !== "ready") return;
+  const task = currentTasks.find((item) => item.id === taskId);
+  if (!task) return;
+  const visibilityChanged = activeStatusFilter &&
+    ((task.status === activeStatusFilter) !== (status === activeStatusFilter));
+  task.status = status;
+  renderSummary(currentTasks);
+  if (visibilityChanged) {
+    renderTasks(getVisibleTasks(currentTasks), month);
+    return;
+  }
+  const select = Array.from(tasksContainer.querySelectorAll(".status-select"))
+    .find((item) => item.dataset.taskId === String(taskId));
+  if (select) {
+    select.value = status;
+    select.dataset.status = status;
+    select.disabled = pendingStatuses.has(`${month}:${taskId}:status`);
   }
 }
 
@@ -271,7 +304,10 @@ async function loadAndRenderTasks(month) {
     // The same month can be selected again before its earlier request finishes.
     if (taskRequest !== request || activeMonth !== month) return;
     if (data.month !== month || !Array.isArray(data.tasks)) throw new Error("Resposta inválida para o mês");
-    currentTasks = data.tasks;
+    currentTasks = data.tasks.map((task) => {
+      const status = pendingStatuses.get(`${month}:${task.id}:status`);
+      return status ? { ...task, status } : task;
+    });
     taskLoadState = "ready";
     renderPage();
   } catch (error) {
