@@ -17,6 +17,11 @@ let months = [];
 let activeMonth = "";
 let activeStatusFilter = "";
 let currentTasks = [];
+let taskRequest = null;
+let monthListRequest = 0;
+let selectionVersion = 0;
+let taskLoadState = "loading";
+const pendingEdits = new Set();
 
 const monthLabel = new Intl.DateTimeFormat("pt-BR", {
   month: "long",
@@ -28,8 +33,8 @@ function formatMonthKey(key) {
   return monthLabel.format(new Date(year, month - 1, 1));
 }
 
-async function apiGet(url) {
-  const response = await fetch(url);
+async function apiGet(url, signal) {
+  const response = await fetch(url, { cache: "no-store", signal });
   if (!response.ok) throw new Error(`Falha na API (${response.status})`);
   return response.json();
 }
@@ -110,7 +115,7 @@ function getVisibleTasks(tasks) {
   return tasks.filter((task) => task.status === activeStatusFilter);
 }
 
-function renderTasks(tasks) {
+function renderTasks(tasks, month) {
   tasksContainer.innerHTML = "";
 
   if (tasks.length === 0) {
@@ -141,17 +146,27 @@ function renderTasks(tasks) {
     statusSelect.value = task.status;
     statusSelect.dataset.status = task.status;
 
+    const notesKey = `${month}:${task.id}:notes`;
+    const statusKey = `${month}:${task.id}:status`;
+    saveNotesButton.disabled = pendingEdits.has(notesKey);
+    statusSelect.disabled = pendingEdits.has(statusKey);
+
     const saveNotes = async () => {
+      if (pendingEdits.has(notesKey) || activeMonth !== month) return;
       const observacoes = notesInput.value.trim();
+      pendingEdits.add(notesKey);
+      saveNotesButton.disabled = true;
       try {
         await apiPatch("/api/tasks/notes", {
-          month: activeMonth,
+          month,
           taskId: task.id,
           observacoes
         });
-        await loadAndRenderTasks(activeMonth);
       } catch (error) {
-        alert(error.message);
+        if (activeMonth === month) alert(error.message);
+      } finally {
+        pendingEdits.delete(notesKey);
+        if (activeMonth === month) await loadAndRenderTasks(month);
       }
     };
 
@@ -164,17 +179,19 @@ function renderTasks(tasks) {
     });
 
     statusSelect.addEventListener("change", async (event) => {
+      if (pendingEdits.has(statusKey) || activeMonth !== month) return;
       const value = event.target.value;
-      event.target.dataset.status = value;
+      pendingEdits.add(statusKey);
+      // Keep the displayed status and counts together until the server commits.
+      statusSelect.value = task.status;
+      statusSelect.disabled = true;
       try {
-        await apiPatch("/api/tasks/status", {
-          month: activeMonth,
-          taskId: task.id,
-          status: value
-        });
-        await loadAndRenderTasks(activeMonth);
+        await apiPatch("/api/tasks/status", { month, taskId: task.id, status: value });
       } catch (error) {
-        alert(error.message);
+        if (activeMonth === month) alert(error.message);
+      } finally {
+        pendingEdits.delete(statusKey);
+        if (activeMonth === month) await loadAndRenderTasks(month);
       }
     });
 
@@ -186,10 +203,7 @@ function renderTasks(tasks) {
 
       try {
         await apiDelete(`/api/base-tasks/${task.id}`);
-        await loadMonths();
-        if (activeMonth) {
-          await loadAndRenderTasks(activeMonth);
-        }
+        await loadAndRenderTasks(activeMonth);
       } catch (error) {
         alert(error.message);
       }
@@ -199,59 +213,99 @@ function renderTasks(tasks) {
   }
 }
 
-function renderPage(tasks) {
-  renderSummary(tasks);
+function renderPage() {
   renderSummaryFilter();
-  renderTasks(getVisibleTasks(tasks));
+  const ready = taskLoadState === "ready";
+  tasksContainer.setAttribute("aria-busy", String(taskLoadState === "loading"));
+  for (const card of summaryCards) card.disabled = !ready;
+  if (!ready) {
+    for (const count of [pendingCount, inProgressCount, doneCount]) count.textContent = "—";
+    const message = document.createElement("li");
+    message.className = "empty-tasks";
+    message.setAttribute("role", "status");
+    message.textContent = taskLoadState === "loading"
+      ? "Carregando tarefas do mês…"
+      : "Não foi possível carregar as tarefas deste mês. Troque de mês ou recarregue a página.";
+    tasksContainer.replaceChildren(message);
+    return;
+  }
+  renderSummary(currentTasks);
+  renderTasks(getVisibleTasks(currentTasks), activeMonth);
 }
 
 async function loadMonths() {
+  const request = ++monthListRequest;
   const data = await apiGet("/api/months");
+  if (request !== monthListRequest) return false;
   months = data.months || [];
-
-  if (!activeMonth) {
-    const reference = data.referenceMonth;
-    activeMonth = months.includes(reference) ? reference : (months[0] || "");
-  }
-
-  if (!months.includes(activeMonth) && months.length > 0) {
-    activeMonth = months[0];
-  }
-
   renderMonthOptions();
+  if (!months.includes(activeMonth)) {
+    const reference = data.referenceMonth;
+    const month = months.includes(reference) ? reference : (months[0] || "");
+    await selectMonth(month);
+  }
+  return true;
+}
+
+async function selectMonth(month) {
+  if (month !== activeMonth) {
+    selectionVersion += 1;
+    activeMonth = month;
+    activeStatusFilter = "";
+    currentTasks = [];
+  }
+  monthSelect.value = month;
+  await loadAndRenderTasks(month);
 }
 
 async function loadAndRenderTasks(month) {
-  const data = await apiGet(`/api/tasks?month=${encodeURIComponent(month)}`);
-  activeMonth = data.month;
-  currentTasks = data.tasks || [];
-  renderPage(currentTasks);
+  if (month !== activeMonth) return;
+  taskRequest?.abort();
+  const request = new AbortController();
+  taskRequest = request;
+  taskLoadState = month ? "loading" : "ready";
+  renderPage();
+  if (!month) return;
+  try {
+    const data = await apiGet(`/api/tasks?month=${encodeURIComponent(month)}`, request.signal);
+    // The same month can be selected again before its earlier request finishes.
+    if (taskRequest !== request || activeMonth !== month) return;
+    if (data.month !== month || !Array.isArray(data.tasks)) throw new Error("Resposta inválida para o mês");
+    currentTasks = data.tasks;
+    taskLoadState = "ready";
+    renderPage();
+  } catch (error) {
+    if (taskRequest !== request || activeMonth !== month || error.name === "AbortError") return;
+    console.error(error);
+    currentTasks = [];
+    taskLoadState = "error";
+    renderPage();
+  }
 }
 
 async function init() {
-  await loadMonths();
-  if (activeMonth) {
-    await loadAndRenderTasks(activeMonth);
-  }
-
-  monthSelect.addEventListener("change", async (event) => {
-    activeMonth = event.target.value;
-    await loadAndRenderTasks(activeMonth);
-  });
+  renderPage();
+  monthSelect.addEventListener("change", (event) => selectMonth(event.target.value));
 
   newMonthButton.addEventListener("click", async () => {
-    await apiPost("/api/months/next");
-    await loadMonths();
-    activeMonth = months[0];
-    monthSelect.value = activeMonth;
-    await loadAndRenderTasks(activeMonth);
+    const previousSelection = selectionVersion;
+    newMonthButton.disabled = true;
+    try {
+      const { month } = await apiPost("/api/months/next");
+      await loadMonths();
+      if (selectionVersion === previousSelection && months.includes(month)) await selectMonth(month);
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      newMonthButton.disabled = false;
+    }
   });
 
   for (const card of summaryCards) {
     card.addEventListener("click", () => {
       const selectedStatus = card.dataset.statusFilter;
       activeStatusFilter = activeStatusFilter === selectedStatus ? "" : selectedStatus;
-      renderPage(currentTasks);
+      renderPage();
     });
   }
 
@@ -270,14 +324,13 @@ async function init() {
     try {
       await apiPost("/api/base-tasks", { atividade, setor, observacoes });
       addTaskForm.reset();
-      await loadMonths();
-      if (activeMonth) {
-        await loadAndRenderTasks(activeMonth);
-      }
+      await loadAndRenderTasks(activeMonth);
     } catch (error) {
       alert(error.message);
     }
   });
+
+  await loadMonths();
 }
 
 init().catch((error) => {

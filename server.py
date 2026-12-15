@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import traceback
+from contextlib import closing
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,7 +175,7 @@ def init_db() -> None:
                 )
                 for task in tasks
             ]
-            with conn.cursor() as cur:
+            with closing(conn.cursor()) as cur:
                 cur.executemany(
                     _sql(
                         """
@@ -364,6 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -375,6 +377,7 @@ class Handler(BaseHTTPRequestHandler):
         body = file_path.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -520,7 +523,17 @@ class Handler(BaseHTTPRequestHandler):
 def run() -> None:
     try:
         print("Iniciando banco de dados...", flush=True)
-        init_db()
+        if os.getenv("RENDER") == "true" and not IS_POSTGRES:
+            raise RuntimeError("DATABASE_URL PostgreSQL é obrigatória no Render")
+        if IS_POSTGRES:
+            # Production already has its schema and history. A deploy must not
+            # run migrations, seed data, or generate a month during startup.
+            with get_conn() as conn:
+                conn.execute("SELECT id, atividade, setor, observacoes FROM base_tasks LIMIT 0")
+                conn.execute("SELECT month_key, created_at FROM months LIMIT 0")
+                conn.execute("SELECT month_key, task_id, status, observacoes, updated_at FROM monthly_tasks LIMIT 0")
+        else:
+            init_db()
         print("Banco de dados pronto.", flush=True)
     except Exception as exc:
         print(f"Falha ao inicializar banco: {exc}", file=sys.stderr, flush=True)
